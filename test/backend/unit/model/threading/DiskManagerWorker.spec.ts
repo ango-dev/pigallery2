@@ -7,9 +7,12 @@ import {ProjectPath} from '../../../../../src/backend/ProjectPath';
 import {Utils} from '../../../../../src/common/Utils';
 import {DiskManager} from '../../../../../src/backend/model/fileaccess/DiskManager';
 import {TestHelper} from '../../../../TestHelper';
+import {MetadataLoader} from '../../../../../src/backend/model/fileaccess/MetadataLoader';
+import {PhotoMetadata} from '../../../../../src/common/entities/PhotoDTO';
 
 declare const before: any;
 declare const afterEach: any;
+declare const beforeEach: any;
 
 describe('DiskMangerWorker', () => {
   before(TestHelper.resetConfig);
@@ -118,6 +121,91 @@ describe('DiskMangerWorker', () => {
       const scanned = await DiskManager.scanDirectory('/');
 
       expect(scanned.media.map(m => m.name)).to.deep.equal(['photo.png']);
+    });
+  });
+
+  describe('loading the metadata in parallel', () => {
+    const dir = path.join(TestHelper.TMP_DIR, 'disk_manager_parallel');
+    const savedLoadPhoto = MetadataLoader.loadPhotoMetadata;
+    const savedLoadVideo = MetadataLoader.loadVideoMetadata;
+    const savedMaxLoads = DiskManager.maxParallelMetadataLoads;
+    let running = 0;
+    let maxRunning = 0;
+    const loaded: string[] = [];
+
+    // the later a file is in the folder, the sooner its metadata loads
+    const fakeLoad = async (fullPath: string): Promise<PhotoMetadata> => {
+      loaded.push(path.basename(fullPath));
+      running++;
+      maxRunning = Math.max(maxRunning, running);
+      const index = parseInt(path.basename(fullPath).slice(1), 10);
+      await new Promise(resolve => setTimeout(resolve, 30 - index));
+      running--;
+      if (path.basename(fullPath).includes('broken')) {
+        throw new Error('broken file');
+      }
+      return {size: {width: index, height: 1}, creationDate: index, fileSize: 1};
+    };
+
+    beforeEach(() => {
+      fs.mkdirSync(dir, {recursive: true});
+      running = 0;
+      maxRunning = 0;
+      loaded.length = 0;
+      Config.Media.folder = dir;
+      ProjectPath.ImageFolder = dir;
+      MetadataLoader.loadPhotoMetadata = fakeLoad;
+      MetadataLoader.loadVideoMetadata = fakeLoad as unknown as typeof MetadataLoader.loadVideoMetadata;
+      DiskManager.maxParallelMetadataLoads = 4;
+    });
+
+    afterEach(() => {
+      MetadataLoader.loadPhotoMetadata = savedLoadPhoto;
+      MetadataLoader.loadVideoMetadata = savedLoadVideo;
+      DiskManager.maxParallelMetadataLoads = savedMaxLoads;
+      fs.rmSync(dir, {recursive: true, force: true});
+    });
+
+    const createFiles = (names: string[]): void => {
+      for (const name of names) {
+        fs.writeFileSync(path.join(dir, name), '');
+      }
+    };
+
+    it('should keep the media in directory order and skip broken files', async () => {
+      const names = [];
+      for (let i = 10; i < 30; i++) {
+        names.push('f' + i + (i % 7 === 3 ? '_broken' : '') + (i % 3 === 0 ? '.mp4' : '.jpg'));
+      }
+      createFiles(names);
+      const expected = fs.readdirSync(dir).filter(n => !n.includes('broken'));
+
+      const scanned = await DiskManager.scanDirectory('/');
+
+      expect(scanned.media.map(m => m.name)).to.deep.equal(expected);
+      expect(scanned.media.map(m => m.metadata.size.width))
+        .to.deep.equal(expected.map(n => parseInt(n.slice(1), 10)));
+      // f10_broken.jpg is the first photo (in a sorted listing), but it can't be loaded
+      expect(scanned.cache!.cover!.name).to.equal(expected.find(n => n.endsWith('.jpg')));
+    });
+
+    it('should load the metadata at once, but not more files than the limit', async () => {
+      createFiles(Array.from({length: 20}, (_, i) => 'f' + (10 + i) + '.mp4'));
+
+      const scanned = await DiskManager.scanDirectory('/');
+
+      expect(scanned.media.length).to.equal(20);
+      expect(maxRunning).to.equal(4);
+    });
+
+    it('should only load the first photo that loads for the cover', async () => {
+      createFiles(['f10.mp4', 'f11_broken.jpg', 'f12.jpg', 'f13.jpg', 'f14.jpg']);
+
+      const scanned = await DiskManager.scanDirectory('/', {coverOnly: true});
+
+      expect(loaded).to.deep.equal(['f11_broken.jpg', 'f12.jpg']);
+      expect(scanned.media.map(m => m.name)).to.deep.equal(['f12.jpg']);
+      expect(scanned.cache!.cover!.name).to.equal('f12.jpg');
     });
   });
 

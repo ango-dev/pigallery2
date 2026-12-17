@@ -1,4 +1,5 @@
 import {promises as fsp, Stats} from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {DirectoryCacheDTO, DirectoryPathDTO, ParentDirectoryDTO, SubDirectoryDTO,} from '../../../common/entities/DirectoryDTO';
 import {PhotoDTO} from '../../../common/entities/PhotoDTO';
@@ -6,6 +7,7 @@ import {ProjectPath} from '../../ProjectPath';
 import {Config} from '../../../common/config/private/Config';
 import {VideoDTO} from '../../../common/entities/VideoDTO';
 import {FileDTO} from '../../../common/entities/FileDTO';
+import {MediaDTO, MediaMetadata} from '../../../common/entities/MediaDTO';
 import {Logger} from '../../Logger';
 import {VideoProcessing} from './fileprocessing/VideoProcessing';
 import {PhotoProcessing} from './fileprocessing/PhotoProcessing';
@@ -28,6 +30,12 @@ const UNSET = null as unknown as never;
 declare const global: { gc: () => void };
 
 export class DiskManager {
+  /**
+   * How many files of a directory have their metadata loaded at once while scanning it.
+   * Reading a video's metadata starts an ffprobe process, so the scan waits mostly on processes and the disk.
+   */
+  public static maxParallelMetadataLoads = Math.max(2, os.availableParallelism());
+
   public static calcLastModified(stat: Stats): number {
     return Math.max(stat.ctime.getTime(), stat.mtime.getTime());
   }
@@ -191,6 +199,22 @@ export class DiskManager {
     }
     const list = await fsp.readdir(absoluteDirectoryName);
     let count = 0;
+    // metadata of the media is loaded in parallel, but kept in directory-entry order
+    const loads: { isPhoto: boolean, media: Promise<MediaDTO | null> }[] = [];
+    let awaitedLoads = 0;
+    const addLoad = async (
+      isPhoto: boolean,
+      file: string,
+      fullFilePath: string,
+      loader: (fullPath: string) => Promise<MediaMetadata>
+    ): Promise<void> => {
+      const media = DiskManager.loadMedia(file, fullFilePath, settings.noMetadata === true ? null : loader);
+      loads.push({isPhoto, media});
+      // keep the number of running loads (e.g. ffprobe processes) bounded
+      while (loads.length - awaitedLoads >= DiskManager.maxParallelMetadataLoads) {
+        await loads[awaitedLoads++].media;
+      }
+    };
 
     for (const file of list) {
       count++;
@@ -245,73 +269,23 @@ export class DiskManager {
       } else if (DiskManager.excludeFile(file)) {
         continue;
       } else if (PhotoProcessing.isPhoto(fullFilePath)) {
-        try {
-          if (settings.noPhoto === true) {
-            continue;
-          }
-
-          // the id is set when the photo is saved to the DB
-          const scannedPhoto: Omit<PhotoDTO, 'id'> = {
-            name: file,
-            directory: UNSET,
-            metadata:
-              settings.noMetadata === true
-                ? UNSET
-                : await MetadataLoader.loadPhotoMetadata(fullFilePath),
-          };
-          const photo = scannedPhoto as PhotoDTO;
-
-          if (!cache.cover) {
-            cache.cover = {
-              ...Utils.clone(photo),
-              directory: {
-                path: directory.path,
-                name: directory.name,
-              }
-            };
-          }
-          // add the cover photo to the list of media, so it will be saved to the DB
-          // and can be queried to populate covers,
-          // otherwise we do not return media list that is only partial
-          directory.media.push(photo);
-
-          if (settings.coverOnly === true) {
-            break;
-          }
-        } catch (e) {
-          Logger.warn(LOG_TAG,
-            'Media loading error, skipping: ' +
-            fullFilePath +
-            ', reason: ' +
-            String(e)
-          );
+        if (settings.noPhoto === true) {
+          continue;
+        }
+        await addLoad(true, file, fullFilePath, (p) => MetadataLoader.loadPhotoMetadata(p));
+        // only the cover is needed: stop at the first photo that loads
+        if (settings.coverOnly === true && await loads[loads.length - 1].media) {
+          break;
         }
       } else if (VideoProcessing.isVideo(fullFilePath)) {
-        try {
-          if (
-            Config.Media.Video.enabled === false ||
-            settings.noVideo === true ||
-            settings.coverOnly === true
-          ) {
-            continue;
-          }
-          const video: Omit<VideoDTO, 'id'> = {
-            name: file,
-            directory: UNSET,
-            metadata:
-              settings.noMetadata === true
-                ? UNSET
-                : await MetadataLoader.loadVideoMetadata(fullFilePath),
-          };
-          directory.media.push(video as VideoDTO);
-        } catch (e) {
-          Logger.warn(LOG_TAG,
-            'Media loading error, skipping: ' +
-            fullFilePath +
-            ', reason: ' +
-            String(e)
-          );
+        if (
+          Config.Media.Video.enabled === false ||
+          settings.noVideo === true ||
+          settings.coverOnly === true
+        ) {
+          continue;
         }
+        await addLoad(false, file, fullFilePath, (p) => MetadataLoader.loadVideoMetadata(p));
       } else if (GPXProcessing.isMetaFile(fullFilePath)) {
 
         try {
@@ -337,6 +311,27 @@ export class DiskManager {
           );
         }
       }
+    }
+
+    for (const load of loads) {
+      const media = await load.media;
+      if (!media) {
+        continue;
+      }
+      // the first photo is the cover
+      if (load.isPhoto && !cache.cover) {
+        cache.cover = {
+          ...Utils.clone(media),
+          directory: {
+            path: directory.path,
+            name: directory.name,
+          }
+        };
+      }
+      // add the cover photo to the list of media, so it will be saved to the DB
+      // and can be queried to populate covers,
+      // otherwise we do not return media list that is only partial
+      directory.media.push(media);
     }
 
     cache.mediaCount = directory.media.length;
@@ -365,6 +360,33 @@ export class DiskManager {
     return directory;
   }
 
+
+  /**
+   * Returns null (and logs) if the metadata can't be loaded, so the file is skipped.
+   */
+  private static async loadMedia(
+    name: string,
+    fullFilePath: string,
+    loader: ((fullPath: string) => Promise<MediaMetadata>) | null
+  ): Promise<MediaDTO | null> {
+    try {
+      // the id is set when the media is saved to the DB
+      const media: Omit<PhotoDTO | VideoDTO, 'id'> = {
+        name,
+        directory: UNSET,
+        metadata: loader ? await loader(fullFilePath) : UNSET,
+      };
+      return media as MediaDTO;
+    } catch (e) {
+      Logger.warn(LOG_TAG,
+        'Media loading error, skipping: ' +
+        fullFilePath +
+        ', reason: ' +
+        String(e)
+      );
+      return null;
+    }
+  }
 
   private static isEnabledMetaFile(fullPath: string): boolean {
     const extension = path.extname(fullPath).toLowerCase();
